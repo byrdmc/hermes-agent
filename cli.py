@@ -4949,6 +4949,29 @@ class HermesCLI:
                 "credential_pool": getattr(self, "_credential_pool", None),
             }
             effective_model = model_override or self.model
+            # Wire config-level sampling params into request_overrides.
+            # These land in agent.request_overrides and merge last in the
+            # transport, overriding any fixed_temperature or profile defaults.
+            # Use is not None checks — never `or` — so 0.0 is preserved.
+            if request_overrides is None:
+                request_overrides = {}
+            _agent_cfg = {}
+            try:
+                from hermes_cli.config import load_config
+                _agent_cfg = load_config().get("agent") or {}
+                for _sampling_key in ("temperature", "top_p", "presence_penalty"):
+                    _val = _agent_cfg.get(_sampling_key)
+                    if _val is not None and _sampling_key not in request_overrides:
+                        request_overrides[_sampling_key] = _val
+            except Exception as exc:
+                logger.warning(
+                    "Failed to inject config-level sampling params into request_overrides: %s — "
+                    "falling back to server defaults (temperature=%s, top_p=%s)",
+                    exc,
+                    _agent_cfg.get("temperature", "(unknown)"),
+                    _agent_cfg.get("top_p", "(unknown)"),
+                )
+
             self.agent = AIAgent(
                 model=effective_model,
                 api_key=runtime.get("api_key"),

@@ -664,6 +664,15 @@ DEFAULT_CONFIG = {
         # only controls how inbound user images are presented.
         "image_input_mode": "auto",
         "disabled_toolsets": [],
+        # Sampling parameters for LLM generation — override the server defaults
+        # on every chat.completions call.  All three default to None (server
+        # chooses).  When set, these land in request_overrides and merge last,
+        # so they override any provider- or model-level fixed temperature.
+        # Note: temperature 0.0 means greedy/deterministic — do not use `or`
+        # for fallback (0.0 is falsy).
+        "temperature": None,
+        "top_p": None,
+        "presence_penalty": None,
     },
     
     "terminal": {

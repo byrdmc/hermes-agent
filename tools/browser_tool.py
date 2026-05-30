@@ -1972,7 +1972,9 @@ def _run_browser_command(
     else:
         cmd_prefix = [browser_cmd]
 
-    cmd_parts = cmd_prefix + backend_args + [
+    # Pass --no-sandbox for containers/VMs that block unprivileged user namespaces
+    chrome_launch_args = ["--args", "--no-sandbox"]
+    cmd_parts = cmd_prefix + chrome_launch_args + backend_args + [
         "--json",
         command
     ] + args

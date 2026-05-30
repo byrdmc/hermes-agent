@@ -1297,31 +1297,43 @@ def _truncate_content(content: str, filename: str, max_chars: int = CONTEXT_FILE
     return head + marker + tail
 
 
-def load_soul_md() -> Optional[str]:
-    """Load SOUL.md from HERMES_HOME and return its content, or None.
+def load_soul_md(soul_path: Optional[str] = None) -> Optional[str]:
+    """Load SOUL.md and return its content, or None.
+
+    When *soul_path* is given, load from that path directly (supports
+    per-child custom identities).  When None, load the global
+    ``HERMES_HOME/SOUL.md``.
 
     Used as the agent identity (slot #1 in the system prompt).  When this
     returns content, ``build_context_files_prompt`` should be called with
     ``skip_soul=True`` so SOUL.md isn't injected twice.
     """
-    try:
-        from hermes_cli.config import ensure_hermes_home
-        ensure_hermes_home()
-    except Exception as e:
-        logger.debug("Could not ensure HERMES_HOME before loading SOUL.md: %s", e)
+    if soul_path is not None:
+        path = Path(os.path.expanduser(str(soul_path))).resolve()
+        label = path.name
+    else:
+        try:
+            from hermes_cli.config import ensure_hermes_home
+            ensure_hermes_home()
+        except Exception as e:
+            logger.debug("Could not ensure HERMES_HOME before loading SOUL.md: %s", e)
 
-    soul_path = get_hermes_home() / "SOUL.md"
-    if not soul_path.exists():
+        path = get_hermes_home() / "SOUL.md"
+        label = "SOUL.md"
+
+    if not path.exists():
+        if soul_path is not None:
+            logger.warning("Soul file not found at %s — child agent will use default identity", path)
         return None
     try:
-        content = soul_path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8").strip()
         if not content:
             return None
-        content = _scan_context_content(content, "SOUL.md")
-        content = _truncate_content(content, "SOUL.md")
+        content = _scan_context_content(content, label)
+        content = _truncate_content(content, label)
         return content
     except Exception as e:
-        logger.debug("Could not read SOUL.md from %s: %s", soul_path, e)
+        logger.debug("Could not read %s from %s: %s", label, path, e)
         return None
 
 

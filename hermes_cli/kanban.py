@@ -650,6 +650,17 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_watch.add_argument("--interval", type=float, default=0.5,
                          help="Poll interval in seconds (default: 0.5)")
 
+    # --- wait ---
+    p_wait = sub.add_parser(
+        "wait",
+        help="Block until a task finishes (done/blocked/failed), then print result as JSON",
+    )
+    p_wait.add_argument("task_id", help="Task id to wait for")
+    p_wait.add_argument("--interval", type=float, default=2.0,
+                        help="Poll interval in seconds (default: 2.0)")
+    p_wait.add_argument("--timeout", type=int, default=None,
+                        help="Max seconds to wait before giving up (default: no limit)")
+
     # --- stats ---
     p_stats = sub.add_parser(
         "stats", help="Per-status + per-assignee counts + oldest-ready age",
@@ -938,6 +949,7 @@ def kanban_command(args: argparse.Namespace) -> int:
         "dispatch": _cmd_dispatch,
         "daemon":   _cmd_daemon,
         "watch":    _cmd_watch,
+        "wait":     _cmd_wait,
         "stats":    _cmd_stats,
         "log":      _cmd_log,
         "runs":     _cmd_runs,
@@ -2326,6 +2338,69 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("\n(stopped)")
         return 0
+
+
+def _cmd_wait(args: argparse.Namespace) -> int:
+    """Block until a task finishes (done/blocked/failed), then print result as JSON."""
+    task_id = args.task_id
+    interval = max(0.5, args.interval)
+    timeout = args.timeout
+    deadline = time.time() + timeout if timeout else None
+
+    terminal_statuses = {"done", "blocked", "failed", "archived"}
+
+    t0 = time.time()
+
+    def _get_task_status():
+        """Return (task, latest_run) or None if task not found."""
+        with kb.connect() as conn:
+            task = kb.get_task(conn, task_id)
+            if not task:
+                return None
+            latest = kb.latest_run(conn, task_id)
+            return (task, latest)
+
+    result = _get_task_status()
+    if not result:
+        print(f"kanban: task {task_id!r} not found", file=sys.stderr)
+        return 1
+
+    task, latest = result
+
+    while task.status not in terminal_statuses:
+        if deadline and time.time() >= deadline:
+            print(f"\n  TIMEOUT: wait exceeded {timeout}s on {task_id}", file=sys.stderr)
+            out = {
+                "task_id": task_id,
+                "status": task.status,
+                "timed_out": True,
+                "elapsed": round(time.time() - t0, 1),
+            }
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 2
+        time.sleep(interval)
+        result = _get_task_status()
+        if not result:
+            print(f"kanban: task {task_id!r} disappeared", file=sys.stderr)
+            return 1
+        task, latest = result
+
+    # Build result with latest run data
+    out = {
+        "task_id": task_id,
+        "status": task.status,
+        "timed_out": False,
+        "elapsed": round(time.time() - t0, 1),
+    }
+    if latest:
+        out["summary"] = latest.summary or ""
+        out["metadata"] = latest.metadata or {}
+    else:
+        out["summary"] = ""
+        out["metadata"] = {}
+
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0 if task.status == "done" else 1
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:

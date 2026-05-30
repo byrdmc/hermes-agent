@@ -94,6 +94,14 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
             _soul_loaded = True
 
     if not _soul_loaded:
+        # Custom role identity (e.g. role="coder" → coder-soul.md).
+        # Set on the agent object by delegate_tool._build_child_agent.
+        _custom_soul = getattr(agent, "_role_soul", None)
+        if _custom_soul:
+            stable_parts.append(_custom_soul)
+            _soul_loaded = True
+
+    if not _soul_loaded:
         # Fallback to hardcoded identity
         stable_parts.append(DEFAULT_AGENT_IDENTITY)
 

@@ -52,6 +52,18 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     ]
 )
 
+# Role profiles: mapping from role name to sampling defaults and optional soul file.
+# Adding a new role is one dict entry — the framework wires everything else.
+# Explicit params from delegate_task() always win over role-profile defaults.
+_ROLE_PROFILES = {
+    "coder": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "presence_penalty": 0.0,
+        "soul_path": os.path.expanduser("~/.hermes/souls/coder-soul.md"),
+    },
+}
+
 
 # ---------------------------------------------------------------------------
 # Subagent approval callbacks
@@ -310,17 +322,18 @@ def _looks_like_error_output(content: str) -> bool:
 
 
 def _normalize_role(r: Optional[str]) -> str:
-    """Normalise a caller-provided role to 'leaf' or 'orchestrator'.
+    """Normalise a caller-provided role to 'leaf', 'orchestrator', or 'coder'.
 
-    None/empty -> 'leaf'.  Unknown strings coerce to 'leaf' with a
-    warning log (matches the silent-degrade pattern of
-    _get_orchestrator_enabled).  _build_child_agent adds a second
-    degrade layer for depth/kill-switch bounds.
+    None/empty -> 'leaf'.  'coder' is a leaf variant with Qwen coding
+    sampling params (temperature=0.6, top_p=0.95, presence_penalty=0).
+    Unknown strings coerce to 'leaf' with a warning log.
+    _build_child_agent adds a second degrade layer for depth/kill-switch
+    bounds on 'orchestrator'.
     """
     if r is None or not r:
         return "leaf"
     r_norm = str(r).strip().lower()
-    if r_norm in {"leaf", "orchestrator"}:
+    if r_norm in {"leaf", "orchestrator", "coder"}:
         return r_norm
     logger.warning("Unknown delegate_task role=%r, coercing to 'leaf'", r)
     return "leaf"
@@ -888,6 +901,12 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Per-child sampling parameters (temperature, top_p, presence_penalty).
+    # Defaults to None = inherit server defaults.  Use is not None — never `or` —
+    # so 0.0 (greedy/deterministic) is not swallowed.
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    presence_penalty: Optional[float] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -899,6 +918,7 @@ def _build_child_agent(
     model on OpenRouter while the parent runs on Nous Portal).
     """
     from run_agent import AIAgent
+    from agent.prompt_builder import load_soul_md as _load_soul_md
     import uuid as _uuid
 
     # ── Role resolution ─────────────────────────────────────────────────
@@ -1103,6 +1123,31 @@ def _build_child_agent(
         # openrouter/pareto-code), so we keep it inherited even when the
         # provider is overridden — it's a no-op on any other model.
 
+    # ── Role profile: sampling defaults from _ROLE_PROFILES ─
+    # Applied when the role has a profile and no explicit params were provided.
+    # Explicit params always win — None-guard preserves caller's intent.
+    _profile = _ROLE_PROFILES.get(role)
+    if _profile:
+        if temperature is None:
+            temperature = _profile.get("temperature")
+        if top_p is None:
+            top_p = _profile.get("top_p")
+        if presence_penalty is None:
+            presence_penalty = _profile.get("presence_penalty")
+
+    # Per-child request_overrides: inject sampling parameters if provided.
+    # Merges last in the transport, so these override server/provider defaults.
+    # Use is not None — never `or` — so 0.0 is not swallowed.
+    child_request_overrides = None
+    if temperature is not None or top_p is not None or presence_penalty is not None:
+        child_request_overrides = {}
+        if temperature is not None:
+            child_request_overrides["temperature"] = temperature
+        if top_p is not None:
+            child_request_overrides["top_p"] = top_p
+        if presence_penalty is not None:
+            child_request_overrides["presence_penalty"] = presence_penalty
+
     child = AIAgent(
         base_url=effective_base_url,
         api_key=effective_api_key,
@@ -1132,9 +1177,20 @@ def _build_child_agent(
         providers_order=child_providers_order,
         provider_sort=child_provider_sort,
         openrouter_min_coding_score=child_openrouter_min_coding_score,
+        request_overrides=child_request_overrides,
         tool_progress_callback=child_progress_cb,
         iteration_budget=None,  # fresh budget per subagent
     )
+    # ── Role soul: load custom identity for the child ─
+    # Ensure the agent_init module is importable so _role_soul is set
+    # before the child's system prompt is built (which happens lazily on
+    # first API call, but _build_system_prompt reads _role_soul sync).
+    if _profile:
+        _soul_path = _profile.get("soul_path")
+        if _soul_path:
+            child._role_soul = _load_soul_md(_soul_path)
+            # Missing file is OK — load_soul_md returns None and logs a
+            # warning; the child falls through to DEFAULT_AGENT_IDENTITY.
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # Set delegation depth so children can't spawn grandchildren
     child._delegate_depth = child_depth
@@ -1915,6 +1971,120 @@ def _recover_tasks_from_json_string(
     return parsed, None
 
 
+def _run_subprocess_child(
+    task_index,
+    task,
+    *,
+    board_dir=None,
+    base_node_id=None,
+    parent_id=None,
+    child_ids=None,
+    default_profile=None,
+    default_artifacts=None,
+    timeout=None,
+):
+    """Spawn a fresh, isolated `hermes chat -Q` subprocess child while the PARENT
+    owns conductor board/manifest registration deterministically.
+
+    The child is CONDUCTOR-BLIND: its prompt is goal+context only — no conductor
+    references. The parent appends the spawned fact + OPEN manifest before spawn,
+    runs the child, and on exit-0 publishes the CLOSE manifest (read-back hash over
+    the declared artifacts). On non-zero exit or timeout the manifest is left OPEN
+    so the conductor correctly never marks the node arrived.
+    """
+    import os as _os, sys as _sys, shutil as _shutil, subprocess as _subprocess
+    import uuid as _uuid, time as _time
+    from pathlib import Path as _Path
+
+    # conductor lives in the PARENT process only; child never imports it
+    _CONDUCTOR_ROOT = "/home/txneng/conductor"
+    if _CONDUCTOR_ROOT not in _sys.path:
+        _sys.path.insert(0, _CONDUCTOR_ROOT)
+    from conductor import board as _board_mod, manifest as _manifest_mod
+
+    goal = task.get("goal", "")
+    context = task.get("context")
+    profile = task.get("profile") or default_profile
+    artifacts = task.get("artifacts") or default_artifacts or []
+    node_id = task.get("node_id") or (
+        f"{base_node_id}-{task_index}" if base_node_id
+        else f"deleg-{_uuid.uuid4().hex[:8]}"
+    )
+
+    if not profile:
+        return {"task_index": task_index, "node_id": node_id, "is_error": True,
+                "error": "transport='subprocess' requires a 'profile'."}
+    if not artifacts:
+        return {"task_index": task_index, "node_id": node_id, "is_error": True,
+                "error": ("transport='subprocess' requires 'artifacts' (declared "
+                          "output paths) so the manifest can close on read-back evidence.")}
+
+    hermes_bin = _shutil.which("hermes")
+    if not hermes_bin:
+        return {"task_index": task_index, "node_id": node_id, "is_error": True,
+                "error": "hermes binary not found on PATH."}
+
+    bdir = _Path(board_dir) if board_dir else (
+        _Path.home() / ".hermes" / "conductor" / "runs" / f"deleg-{_uuid.uuid4().hex[:8]}"
+    )
+    man_dir = bdir / "manifests"
+    man_dir.mkdir(parents=True, exist_ok=True)
+    space = str(man_dir / f"{node_id}.xml")
+    children = list(child_ids or [])
+
+    bd = _board_mod.Board(str(bdir / "board"))
+    # PARENT registers BEFORE spawn
+    bd.append_spawned(node_id, space, parent=parent_id, children=children)
+    _manifest_mod.open_manifest(space, node_id, parent_id, children, list(artifacts))
+
+    # child prompt: goal (+context) ONLY — conductor-blind
+    combined_prompt = goal if not (context and str(context).strip()) \
+        else f"{goal}\n\nCONTEXT:\n{context}"
+
+    # clean env: drop parent credentials; `-p <profile>` gives the child its own HERMES_HOME
+    def _is_secret(k):
+        ku = k.upper()
+        return any(s in ku for s in
+                   ("API_KEY", "_TOKEN", "TOKEN_", "SECRET", "PASSWORD", "ANTHROPIC", "OPENAI"))
+    child_env = {k: v for k, v in _os.environ.items() if not _is_secret(k)}
+    child_env.pop("HERMES_HOME", None)  # let -p resolve it
+    _pp = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = _CONDUCTOR_ROOT + ((":" + _pp) if _pp else "")
+
+    cmd = [hermes_bin, "-p", profile, "chat", "-Q", "-q", combined_prompt]
+    t0 = _time.time()
+    try:
+        proc = _subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=(timeout or 600), env=child_env)
+    except _subprocess.TimeoutExpired:
+        return {"task_index": task_index, "node_id": node_id, "space": space,
+                "is_error": True, "timed_out": True,
+                "error": f"subprocess child timed out after {timeout or 600}s; manifest left OPEN.",
+                "duration_ms": int((_time.time() - t0) * 1000)}
+
+    duration_ms = int((_time.time() - t0) * 1000)
+    if proc.returncode != 0:
+        return {"task_index": task_index, "node_id": node_id, "space": space,
+                "is_error": True, "returncode": proc.returncode,
+                "error": (proc.stderr or "").strip()[:1000],
+                "summary": (proc.stdout or "").strip(),
+                "duration_ms": duration_ms}
+
+    # exit 0 -> close manifest (read-back hash over the now-written artifacts)
+    try:
+        _manifest_mod.close_manifest(space, node_id, parent_id, children, list(artifacts))
+    except Exception as exc:
+        return {"task_index": task_index, "node_id": node_id, "space": space,
+                "is_error": True,
+                "error": f"child exited 0 but close_manifest failed (artifact missing/unreadable?): {exc}",
+                "summary": (proc.stdout or "").strip(),
+                "duration_ms": duration_ms}
+
+    return {"task_index": task_index, "node_id": node_id, "space": space,
+            "is_error": False, "summary": (proc.stdout or "").strip(),
+            "artifacts": list(artifacts), "duration_ms": duration_ms}
+
+
 def delegate_task(
     goal: Optional[str] = None,
     context: Optional[str] = None,
@@ -1924,6 +2094,20 @@ def delegate_task(
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
+    transport: Optional[str] = None,
+    profile: Optional[str] = None,
+    board_dir: Optional[str] = None,
+    node_id: Optional[str] = None,
+    parent_id: Optional[str] = None,
+    child_ids: Optional[List[str]] = None,
+    artifacts: Optional[List[str]] = None,
+    timeout: Optional[int] = None,
+    # Per-child sampling parameters (single-task mode).
+    # In batch mode, put these inside each task dict instead.
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    presence_penalty: Optional[float] = None,
+    # Internal — passed by the framework
     parent_agent=None,
 ) -> str:
     """
@@ -2017,7 +2201,18 @@ def delegate_task(
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [
-            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role}
+            {
+                "goal": goal,
+                "context": context,
+                "toolsets": toolsets,
+                "role": top_role,
+                "temperature": temperature,
+                "top_p": top_p,
+                "presence_penalty": presence_penalty,
+                "profile": profile,
+                "artifacts": artifacts,
+                "node_id": node_id,
+            }
         ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
@@ -2036,6 +2231,29 @@ def delegate_task(
 
     overall_start = time.monotonic()
     results = []
+
+    # ── Opt-in subprocess transport (conductor-registered, isolated child) ──
+    # transport="subprocess" bypasses _build_child_agent/_run_single_child
+    # entirely. The PARENT owns all conductor board/manifest writes; the child
+    # is conductor-blind (its prompt is goal+context only).
+    if transport == "subprocess":
+        for _i, _t in enumerate(task_list):
+            results.append(
+                _run_subprocess_child(
+                    _i, _t,
+                    board_dir=board_dir, base_node_id=node_id,
+                    parent_id=parent_id, child_ids=child_ids,
+                    default_profile=profile, default_artifacts=artifacts,
+                    timeout=timeout,
+                )
+            )
+        return json.dumps(
+            {
+                "results": results,
+                "total_duration_seconds": round(time.monotonic() - overall_start, 2),
+            },
+            ensure_ascii=False,
+        )
 
     n_tasks = len(task_list)
     # Track goal labels for progress display (truncated for readability)
@@ -2080,6 +2298,9 @@ def delegate_task(
                     else (acp_args if acp_args is not None else creds.get("args"))
                 ),
                 role=effective_role,
+                temperature=t.get("temperature"),
+                top_p=t.get("top_p"),
+                presence_penalty=t.get("presence_penalty"),
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
@@ -2793,6 +3014,14 @@ registry.register(
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
         role=args.get("role"),
+        transport=args.get("transport"),
+        profile=args.get("profile"),
+        board_dir=args.get("board_dir"),
+        node_id=args.get("node_id"),
+        parent_id=args.get("parent_id"),
+        child_ids=args.get("child_ids"),
+        artifacts=args.get("artifacts"),
+        timeout=args.get("timeout"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
